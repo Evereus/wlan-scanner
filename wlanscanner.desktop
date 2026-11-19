@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=WLAN-Scanner
+Comment=WLAN-Netze, Zugangspunkte, Kanäle und Signalstärke anzeigen
+Exec=/home/Ev01/Projekte/WlanScanner/wlanscanner.py
+Icon=network-wireless
+Terminal=false
+Categories=Network;
