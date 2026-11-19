@@ -163,10 +163,11 @@ class Abfrage(threading.Thread):
         self.bote = bote
         self.pause = threading.Event()
         self.jetzt_suchen = threading.Event()
+        self.halt = threading.Event()
 
     def run(self):
         letzte_liste = letzter_scan = 0
-        while True:
+        while not self.halt.is_set():
             t = time.monotonic()
             g = self.geraet
             if g and not self.pause.is_set():
@@ -184,7 +185,7 @@ class Abfrage(threading.Thread):
                     self.bote.hinweis.emit(str(h))
                 except Exception as e:      # Hintergrund darf nie sterben
                     self.bote.hinweis.emit(f"Fehler beim Lesen: {e}")
-            time.sleep(VERBINDUNG_S)
+            self.halt.wait(VERBINDUNG_S)
 
 
 # --------------------------------------------------------------------------
@@ -1094,7 +1095,13 @@ def main():
                     f.write(bericht + "\n")
             app.quit()
         QTimer.singleShot(int(nach * 1000), ende)
-    sys.exit(app.exec())
+    code = app.exec()
+    # Hintergrund-Thread anhalten, dann hart beenden: sonst kann ein noch laufender
+    # nmcli-Aufruf beim Abbau von Qt in schon gelöschte Objekte schreiben (Absturz).
+    fenster.abfrage.halt.set()
+    fenster.abfrage.join(timeout=3)
+    sys.stdout and sys.stdout.flush()
+    os._exit(code)
 
 
 if __name__ == "__main__":
