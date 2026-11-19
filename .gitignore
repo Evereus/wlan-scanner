@@ -4,3 +4,4 @@ oui.txt
 build/
 dist/
 *.spec
+windows/
