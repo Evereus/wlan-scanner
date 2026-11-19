@@ -249,14 +249,27 @@ class Fenster(Gtk.Window):
     def __init__(self):
         super().__init__(title="WLAN-Scanner")
         self.set_default_size(1060, 700)
-        # kleiner Bildschirm (z. B. HyperPixel 720x720): Fenster füllt ihn aus
-        anzeige = Gdk.Display.get_default()
-        monitor = anzeige.get_primary_monitor() or anzeige.get_monitor(0) if anzeige else None
-        self.klein = bool(monitor and monitor.get_geometry().width < 1100)
-        if self.klein:
+        # Bildschirmgröße (WLANSCANNER_GROESSE=BxH überschreibt, zum Testen)
+        #   schmal  (< 1100 px breit, z. B. HyperPixel 720x720): Spalten ausblenden
+        #   niedrig (< 800 px hoch, z. B. uConsole 1280x720): Bereiche niedriger
+        # In beiden Fällen füllt das Fenster den Bildschirm aus.
+        breite = hoehe = 0
+        vorgabe = re.fullmatch(r"(\d+)x(\d+)", os.environ.get("WLANSCANNER_GROESSE", ""))
+        if vorgabe:
+            breite, hoehe = int(vorgabe.group(1)), int(vorgabe.group(2))
+        else:
+            anzeige = Gdk.Display.get_default()
+            monitor = (anzeige.get_primary_monitor() or anzeige.get_monitor(0)) if anzeige else None
+            if monitor:
+                g = monitor.get_geometry()
+                breite, hoehe = g.width, g.height
+        self.klein = 0 < breite < 1100
+        self.niedrig = self.klein or 0 < hoehe < 800
+        if self.niedrig:
             self.maximize()
         self.set_icon_name("network-wireless")
         self.connect("destroy", Gtk.main_quit)
+        self.connect("key-press-event", self._taste)
 
         self.geraet = self._wlan_geraet()
         self.hersteller = Hersteller()
@@ -328,13 +341,14 @@ class Fenster(Gtk.Window):
 
         # Reiter
         reiter = Gtk.Notebook()
-        reiter.set_size_request(-1, 240 if self.klein else 420)
+        reiter.set_size_request(-1, 240 if self.niedrig else 420)
         haupt.pack_start(reiter, True, True, 0)
 
         self.modell = Gtk.TreeStore(str, str, str, str, int, int, str, int, str, str, str,
                                     int, str, bool, str)
         self.modell.set_sort_column_id(self.S_PROZ, Gtk.SortType.DESCENDING)
         self.liste = Gtk.TreeView(model=self.modell)
+        self.liste.set_enable_search(False)   # Buchstaben sind Tastenkürzel
         self.liste.set_enable_tree_lines(True)
         self.liste.get_selection().connect("changed", self._auswahl)
         self._spalten()
@@ -392,6 +406,25 @@ class Fenster(Gtk.Window):
         if self.klein:   # schmaler Bildschirm: Wichtiges zuerst sichtbar
             for spalte in (herst, bnd, rate):
                 spalte.set_visible(False)
+
+    def _taste(self, _w, ev):
+        """Tastatur (z. B. uConsole ohne Touch): F5/R suchen, Leertaste Pause,
+        1/2/3 bzw. Strg+Bild auf/ab Reiter, Strg+Q oder Esc beenden."""
+        name = Gdk.keyval_name(ev.keyval) or ""
+        strg = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        if name == "F5" or (name.lower() == "r" and not strg):
+            self.abfrage.jetzt_suchen.set()
+        elif name == "space":
+            self.pause_knopf.set_active(not self.pause_knopf.get_active())
+        elif name in ("1", "2", "3", "KP_1", "KP_2", "KP_3"):
+            self.reiter.set_current_page(int(name[-1]) - 1)
+        elif name in ("Tab",) and strg:
+            self.reiter.next_page() if self.reiter.get_current_page() < 2 else self.reiter.set_current_page(0)
+        elif name == "Escape" or (strg and name.lower() == "q"):
+            Gtk.main_quit()
+        else:
+            return False
+        return True
 
     def _pause(self, knopf):
         if knopf.get_active():
@@ -520,7 +553,8 @@ class Fenster(Gtk.Window):
         if neu_eingefuegt:
             self.liste.expand_all()
         self.status.set_text(
-            "„ca.“ = aus Prozent geschätzt · gut ab −67 dBm · Zeile antippen → Verlauf" if self.klein else
+            "„ca.“ = aus Prozent geschätzt · gut ab −67 dBm · Zeile wählen → Verlauf · "
+            "Tasten: F5 suchen, Leertaste Pause, 1/2/3 Reiter, Strg+Q Ende" if self.niedrig else
             "dBm: verbundener Zugangspunkt gemessen, andere aus Prozent geschätzt (ca.).  "
             "Gut ab −67 dBm, für Videotelefonie besser als −70 dBm.  "
             "Zeile anklicken → Verlauf.")

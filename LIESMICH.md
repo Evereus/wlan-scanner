@@ -25,3 +25,26 @@ Läuft ebenso: Dateien nach `~/Projekte/WlanScanner` kopieren, `./verknuepfung-a
   (nicht im Repo, 6 MB) oder `sudo apt install ieee-data`.
 - Auf Bildschirmen < 1100 px: Fenster maximiert, Hersteller/Band/Rate ausgeblendet, kleinere Grafiken.
 - Suchlauf (`nmcli dev wifi rescan`) ist nur aus der Desktop-Sitzung erlaubt, nicht per SSH (polkit).
+
+## ClockworkPi uConsole (1280×720, Tastatur + Trackball)
+
+```bash
+git clone https://github.com/Evereus/wlan-scanner.git ~/Projekte/WlanScanner   # gh auth login vorher, Repo ist privat
+cd ~/Projekte/WlanScanner
+./installieren.sh            # prüft, legt Starter an
+./installieren.sh --pakete   # falls etwas fehlt: apt install (sudo)
+```
+
+Bei Bildschirmen unter 800 px Höhe startet das Fenster maximiert mit niedrigeren Bereichen.
+
+## Tastatur
+
+| Taste | Wirkung |
+|---|---|
+| F5 oder R | sofort neu suchen |
+| Leertaste | anhalten / weiter |
+| 1 / 2 / 3 | Reiter Netze / Kanäle / Verlauf (Strg+Tab: nächster) |
+| ↑ ↓ | in der Liste wählen → Verlauf zeigt diese Auswahl |
+| Esc oder Strg+Q | beenden |
+
+Testen einer anderen Bildschirmgröße: `WLANSCANNER_GROESSE=1280x720 ./wlanscanner.py`
