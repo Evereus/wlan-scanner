@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -86,6 +87,75 @@ def nmcli_felder(zeile):
     """nmcli -t trennt mit ':' und maskiert ':' in Werten als '\\:'."""
     teile = re.split(r"(?<!\\):", zeile)
     return [t.replace("\\:", ":").replace("\\\\", "\\") for t in teile]
+
+
+_GERAETE_NAMEN = {}
+
+
+def wlan_geraete():
+    """[(gerät, anzeigename, verbunden)] aller WLAN-Geräte laut NetworkManager."""
+    try:
+        aus = subprocess.run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    ergebnis = []
+    for z in aus.splitlines():
+        f = nmcli_felder(z)
+        if len(f) < 4 or f[1] != "wifi":
+            continue
+        g = f[0]
+        if g not in _GERAETE_NAMEN:
+            try:
+                info = subprocess.run(["nmcli", "-g", "GENERAL.VENDOR,GENERAL.PRODUCT", "dev", "show", g],
+                                      capture_output=True, text=True, timeout=5).stdout.splitlines()
+            except (OSError, subprocess.TimeoutExpired):
+                info = []
+            hersteller = (info[0] if info else "").replace(" Corporation", "").replace(", Inc.", "")
+            produkt = info[1].split(" (")[0].split(" [")[0] if len(info) > 1 else ""
+            _GERAETE_NAMEN[g] = " ".join(t for t in (hersteller, produkt) if t)
+        name = f"{g} · {_GERAETE_NAMEN[g]}" if _GERAETE_NAMEN[g] else g
+        verbunden = f[2] == "connected"
+        if verbunden and f[3]:
+            name += f"  (mit {f[3]})"
+        elif f[2] == "unavailable":
+            name += "  (aus)"
+        ergebnis.append((g, name, verbunden))
+    return ergebnis
+
+
+def wlan_profile(ssid):
+    """UUIDs gespeicherter WLAN-Profile mit dieser SSID."""
+    try:
+        aus = subprocess.run(["nmcli", "-t", "-f", "UUID,TYPE", "con", "show"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    uuids = []
+    for z in aus.splitlines():
+        uuid, _, typ = z.partition(":")
+        if typ != "802-11-wireless":
+            continue
+        r = subprocess.run(["nmcli", "-g", "802-11-wireless.ssid", "con", "show", uuid],
+                           capture_output=True, text=True, timeout=5)
+        if r.stdout.strip().replace("\\:", ":") == ssid:
+            uuids.append(uuid)
+    return uuids
+
+
+def nmcli_ausfuehren(befehl):
+    """nmcli ausführen; WLANSCANNER_TROCKEN=1 zeigt nur an. -> (ok, meldung)"""
+    if os.environ.get("WLANSCANNER_TROCKEN"):
+        print("TROCKEN:", " ".join(befehl), flush=True)
+        if "add" in befehl:
+            return True, "Verbindung »x« (00000000-0000-0000-0000-000000000000) erfolgreich hinzugefügt."
+        return True, ""
+    try:
+        r = subprocess.run(befehl, capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return r.returncode == 0, (r.stderr.strip() or r.stdout.strip())
 
 
 class Hersteller:
@@ -165,8 +235,10 @@ class Abfrage(threading.Thread):
                     letzte_liste = t - AKTUALISIEREN_S + 1.5   # Ergebnisse kurz danach holen
                 if t - letzte_liste > AKTUALISIEREN_S:
                     letzte_liste = t
-                    GLib.idle_add(self.bei_liste, self._liste())
-                GLib.idle_add(self.bei_verbindung, self._verbindung())
+                    geraet = self.geraet
+                    GLib.idle_add(self.bei_liste, geraet, self._liste())
+                geraet = self.geraet
+                GLib.idle_add(self.bei_verbindung, geraet, self._verbindung())
             time.sleep(VERBINDUNG_S)
 
     def _liste(self):
@@ -271,7 +343,11 @@ class Fenster(Gtk.Window):
         self.connect("destroy", Gtk.main_quit)
         self.connect("key-press-event", self._taste)
 
-        self.geraet = self._wlan_geraet()
+        self.geraete = wlan_geraete()
+        self.geraet = next((g for g, _n, _v in self.geraete if _v), None) or \
+            (self.geraete[0][0] if self.geraete else None)
+        self.verbinde_gerade = False
+        self._fuellt = False
         self.hersteller = Hersteller()
         self.aps = {}            # bssid -> Zugangspunkt
         self.farbe_ssid = {}
@@ -289,19 +365,7 @@ class Fenster(Gtk.Window):
         self.abfrage.jetzt_suchen.set()
         self.abfrage.start()
         GLib.timeout_add_seconds(1, self._takt)
-
-    @staticmethod
-    def _wlan_geraet():
-        try:
-            aus = subprocess.run(["nmcli", "-t", "-f", "DEVICE,TYPE", "dev"],
-                                 capture_output=True, text=True, timeout=5).stdout
-        except OSError:
-            return None
-        for z in aus.splitlines():
-            g, _, typ = z.partition(":")
-            if typ == "wifi":
-                return g
-        return None
+        GLib.timeout_add_seconds(5, self._geraete_pruefen)
 
     # ---------- Aufbau ----------
     def _oberflaeche(self):
@@ -319,8 +383,35 @@ class Fenster(Gtk.Window):
         kopf.pack_start(self.pause_knopf)
         self.kopf = kopf
 
+        self.geraete_wahl = Gtk.ComboBoxText()
+        self.geraete_wahl.set_tooltip_text("WLAN-Gerät, mit dem gesucht und verbunden wird (G)")
+        self._geraete_fuellen()
+        self.geraete_wahl.connect("changed", self._geraet_gewechselt)
+        kopf.pack_start(self.geraete_wahl)
+
+        self.verbinden_knopf = Gtk.Button(label="Verbinden")
+        self.verbinden_knopf.set_image(Gtk.Image.new_from_icon_name(
+            "network-wireless-symbolic", Gtk.IconSize.BUTTON))
+        self.verbinden_knopf.set_always_show_image(True)
+        self.verbinden_knopf.get_style_context().add_class("suggested-action")
+        self.verbinden_knopf.set_tooltip_text(
+            "Mit dem gewählten Zugangspunkt bzw. Netz verbinden (Enter, Doppelklick oder V)")
+        self.verbinden_knopf.set_sensitive(False)
+        self.verbinden_knopf.connect("clicked", lambda *_: self._verbinden())
+        kopf.pack_end(self.verbinden_knopf)
+        self.drehen = Gtk.Spinner()
+        kopf.pack_end(self.drehen)
+
         haupt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=10)
         self.add(haupt)
+
+        # Meldungen zum Verbinden
+        self.meldung = Gtk.InfoBar(show_close_button=True)
+        self.meldung_text = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.meldung.get_content_area().add(self.meldung_text)
+        self.meldung.connect("response", lambda b, _r: b.hide())
+        self.meldung.set_no_show_all(True)
+        haupt.pack_start(self.meldung, False, False, 0)
 
         # Verbindungs-Kasten
         rahmen = Gtk.Frame(label=" Aktuelle Verbindung ")
@@ -351,6 +442,7 @@ class Fenster(Gtk.Window):
         self.liste.set_enable_search(False)   # Buchstaben sind Tastenkürzel
         self.liste.set_enable_tree_lines(True)
         self.liste.get_selection().connect("changed", self._auswahl)
+        self.liste.connect("row-activated", lambda *_: self._verbinden())
         self._spalten()
         rollen = Gtk.ScrolledWindow()
         rollen.add(self.liste)
@@ -420,6 +512,10 @@ class Fenster(Gtk.Window):
             self.reiter.set_current_page(int(name[-1]) - 1)
         elif name in ("Tab",) and strg:
             self.reiter.next_page() if self.reiter.get_current_page() < 2 else self.reiter.set_current_page(0)
+        elif name.lower() == "v" and not strg:
+            self._verbinden()
+        elif name.lower() == "g" and not strg:
+            self.geraete_wahl.popup()
         elif name == "Escape" or (strg and name.lower() == "q"):
             Gtk.main_quit()
         else:
@@ -432,14 +528,253 @@ class Fenster(Gtk.Window):
         else:
             self.abfrage.pause.clear()
 
+    # ---------- Gerät wählen ----------
+    def _geraete_fuellen(self):
+        self._fuellt = True
+        self.geraete_wahl.remove_all()
+        for g, name, _v in self.geraete:
+            self.geraete_wahl.append(g, name)
+        if self.geraet:
+            self.geraete_wahl.set_active_id(self.geraet)
+        self.geraete_wahl.set_sensitive(len(self.geraete) > 1)
+        self._fuellt = False
+
+    def _geraete_pruefen(self):
+        """USB-WLAN-Sticks ein-/ausgesteckt? Liste auffrischen."""
+        neu = wlan_geraete()
+        if [(g, n) for g, n, _ in neu] != [(g, n) for g, n, _ in self.geraete]:
+            self.geraete = neu
+            if self.geraet not in [g for g, _n, _v in neu] and neu:
+                self.geraet = neu[0][0]
+                self._geraet_setzen(self.geraet)
+            self._geraete_fuellen()
+        return True
+
+    def _geraet_gewechselt(self, wahl):
+        g = wahl.get_active_id()
+        if self._fuellt or not g or g == self.geraet:
+            return
+        self._geraet_setzen(g)
+
+    def _geraet_setzen(self, g):
+        self.geraet = g
+        self.aps.clear()
+        self.zeilen_ap.clear()
+        self.zeilen_netz.clear()
+        self.modell.clear()
+        self.verbindung = {}
+        self.verbindung_verlauf.clear()
+        self._zeige_verbindung()
+        self.abfrage.geraet = g
+        self.abfrage.jetzt_suchen.set()
+        for w in (self.mini, self.kanalbild, self.verlaufbild):
+            w.queue_draw()
+        self._knopf_pruefen()
+
+    # ---------- Verbinden ----------
+    def _ziel(self):
+        """(ssid, bssid|None, sicherheit) der Auswahl oder None."""
+        if not self.ausgewaehlt:
+            return None
+        art, wert = self.ausgewaehlt
+        if art == "ap":
+            ap = self.aps.get(wert)
+            return (ap.ssid, ap.bssid, ap.sicherheit) if ap else None
+        aps = [a for a in self.aps.values() if a.ssid == wert]
+        if not aps:
+            return None
+        bester = max(aps, key=lambda a: a.dbm)
+        return wert, None, bester.sicherheit
+
+    def _knopf_pruefen(self):
+        ziel = self._ziel()
+        self.verbinden_knopf.set_sensitive(bool(ziel and ziel[0]) and not self.verbinde_gerade)
+
+    def _melden(self, text, art=Gtk.MessageType.INFO):
+        self.meldung.set_message_type(art)
+        self.meldung_text.set_text(text)
+        self.meldung_text.show()
+        self.meldung.show()
+
+    def _verbinden(self):
+        ziel = self._ziel()
+        if self.verbinde_gerade or not ziel:
+            return
+        ssid, bssid, sich = ziel
+        if not ssid:
+            self._melden("Versteckte Netze kann der Scanner nicht verbinden (SSID unbekannt).",
+                         Gtk.MessageType.WARNING)
+            return
+        if "802.1X" in sich:
+            self._melden(f"»{ssid}« nutzt WPA-Enterprise (Benutzername + Zertifikat). Bitte über die "
+                         "Netzwerkeinstellungen des Systems verbinden.", Gtk.MessageType.WARNING)
+            return
+        ap = self.aps.get(bssid) if bssid else None
+        if ap and ap.verbunden:
+            self._melden(f"Mit diesem Zugangspunkt von »{ssid}« ist {self.geraet} schon verbunden.")
+            return
+        offen = sich in ("", "offen", "--")
+        self.verbinde_gerade = True
+        self._knopf_pruefen()
+        self.drehen.start()
+        wo = f"Zugangspunkt {bssid}" if bssid else "stärksten Zugangspunkt"
+        self._melden(f"Prüfe gespeicherte Profile für »{ssid}« …")
+
+        def weiter(profile):
+            if profile:
+                self._melden(f"Verbinde {self.geraet} mit »{ssid}« ({wo}) …")
+                self._im_hintergrund(ssid, bssid, sich, profile[0], None, neu=False)
+            elif offen:
+                self._melden(f"Verbinde {self.geraet} mit dem offenen Netz »{ssid}« ({wo}) …")
+                self._im_hintergrund(ssid, bssid, sich, None, None, neu=True)
+            else:
+                pw = self._passwort_fragen(ssid, sich)
+                if pw is None:
+                    self._fertig(None, "Abgebrochen.")
+                    return
+                self._melden(f"Verbinde {self.geraet} mit »{ssid}« ({wo}) …")
+                self._im_hintergrund(ssid, bssid, sich, None, pw, neu=True)
+
+        def profile_suchen():
+            profile = wlan_profile(ssid)            # nmcli-Aufrufe im Hintergrund
+            GLib.idle_add(lambda: weiter(profile) and False)
+
+        threading.Thread(target=profile_suchen, daemon=True).start()
+
+    def _passwort_fragen(self, ssid, sich, fehler=None):
+        d = Gtk.Dialog(title="WLAN-Passwort", transient_for=self, modal=True)
+        d.add_buttons("Abbrechen", Gtk.ResponseType.CANCEL, "Verbinden", Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.OK)
+        box = d.get_content_area()
+        box.set_spacing(8)
+        box.set_border_width(12)
+        text = f"Passwort für »{GLib.markup_escape_text(ssid)}« ({GLib.markup_escape_text(sich)}):"
+        if fehler:
+            text = f"<span foreground='#e05050'>{GLib.markup_escape_text(fehler)}</span>\n" + text
+        lab = Gtk.Label(xalign=0)
+        lab.set_markup(text)
+        box.add(lab)
+        feld = Gtk.Entry(visibility=False, activates_default=True, width_chars=32)
+        feld.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        box.add(feld)
+        zeigen = Gtk.CheckButton(label="Passwort anzeigen")
+        zeigen.connect("toggled", lambda c: feld.set_visibility(c.get_active()))
+        box.add(zeigen)
+        hinweis = Gtk.Label(xalign=0, label="Wird im WLAN-Profil des Systems gespeichert.")
+        hinweis.get_style_context().add_class("dim-label")
+        box.add(hinweis)
+        d.show_all()
+        while True:
+            antwort = d.run()
+            pw = feld.get_text()
+            if antwort != Gtk.ResponseType.OK:
+                pw = None
+                break
+            if 8 <= len(pw) <= 63 or len(pw) == 64 or "WEP" in sich:
+                break
+            lab.set_markup("<span foreground='#e05050'>WPA-Passwörter haben 8 bis 63 Zeichen.</span>\n"
+                           + text)
+        d.destroy()
+        return pw
+
+    def _im_hintergrund(self, ssid, bssid, sich, uuid, pw, neu):
+        geraet = self.geraet
+
+        def arbeit():
+            angelegt = None
+            pwdatei = None
+            try:
+                if neu:
+                    befehl = ["nmcli", "con", "add", "type", "wifi", "con-name", ssid,
+                              "ssid", ssid, "connection.autoconnect", "no"]
+                    if pw is not None:
+                        if "WEP" in sich:
+                            befehl += ["wifi-sec.key-mgmt", "none", "wifi-sec.wep-key-type", "key"]
+                        else:
+                            sae = "WPA3" in sich and "WPA2" not in sich and "WPA1" not in sich
+                            befehl += ["wifi-sec.key-mgmt", "sae" if sae else "wpa-psk",
+                                       "wifi-sec.psk-flags", "0"]
+                    ok, text = nmcli_ausfuehren(befehl)
+                    if not ok and "ifname" in text:      # ältere nmcli verlangen ifname
+                        ok, text = nmcli_ausfuehren(befehl[:4] + ["ifname", "*"] + befehl[4:])
+                    if not ok:
+                        return False, f"Profil konnte nicht angelegt werden: {text}"
+                    m = re.search(r"\(([0-9a-f-]{36})\)", text)
+                    uuid = angelegt = m.group(1) if m else None
+                    if not uuid:
+                        return False, f"Profil angelegt, aber UUID unbekannt: {text}"
+                else:
+                    uuid = self_uuid
+                befehl = ["nmcli", "--wait", "45", "con", "up", "uuid", uuid, "ifname", geraet]
+                if bssid:
+                    befehl += ["ap", bssid]     # nur für diese Verbindung, nicht im Profil
+                if pw is not None:
+                    # Passwort über Datei (nur für uns lesbar), nicht auf der Befehlszeile
+                    ordner = os.environ.get("XDG_RUNTIME_DIR") or None
+                    fd, pwdatei = tempfile.mkstemp(prefix="wlanscanner-", dir=ordner)
+                    schluessel = ("802-11-wireless-security.wep-key0" if "WEP" in sich
+                                  else "802-11-wireless-security.psk")
+                    with os.fdopen(fd, "w") as f:
+                        f.write(f"{schluessel}:{pw}\n")
+                    befehl += ["passwd-file", pwdatei]
+                ok, text = nmcli_ausfuehren(befehl)
+                if ok:
+                    if angelegt:   # erst nach Erfolg automatisch verbinden lassen
+                        nmcli_ausfuehren(["nmcli", "con", "modify", "uuid", angelegt,
+                                          "connection.autoconnect", "yes"])
+                    return True, text
+                if angelegt:   # eigenes, gerade angelegtes Profil wieder entfernen
+                    nmcli_ausfuehren(["nmcli", "con", "delete", "uuid", angelegt])
+                return False, text
+            finally:
+                if pwdatei:
+                    os.unlink(pwdatei)
+
+        self_uuid = uuid
+
+        def los():
+            ok, text = arbeit()
+            GLib.idle_add(self._fertig, ok, text, ssid, bssid, sich, neu)
+
+        threading.Thread(target=los, daemon=True).start()
+
+    def _fertig(self, ok, text, ssid=None, bssid=None, sich="", neu=False):
+        self.verbinde_gerade = False
+        self.drehen.stop()
+        self._knopf_pruefen()
+        if ok is None:
+            self.meldung.hide()
+        elif ok:
+            wo = f" (Zugangspunkt {bssid})" if bssid else ""
+            self._melden(f"✓ {self.geraet} ist mit »{ssid}«{wo} verbunden.")
+            self.abfrage.jetzt_suchen.set()
+        else:
+            falsches_pw = re.search(r"[Ss]ecrets were required|password|802-1x supplicant|"
+                                    r"No secrets|psk", text)
+            self._melden(f"Verbindung mit »{ssid}« fehlgeschlagen:\n{text}"
+                         + ("\nVermutlich falsches Passwort." if falsches_pw else ""),
+                         Gtk.MessageType.ERROR)
+            if falsches_pw and not neu:
+                # gespeichertes Profil hat ein falsches/fehlendes Passwort -> neu fragen
+                pw = self._passwort_fragen(ssid, sich, "Das gespeicherte Passwort passt nicht.")
+                if pw is not None:
+                    uuids = wlan_profile(ssid)
+                    if uuids:
+                        self.verbinde_gerade = True
+                        self.drehen.start()
+                        self._knopf_pruefen()
+                        self._melden(f"Verbinde {self.geraet} mit »{ssid}« …")
+                        self._im_hintergrund(ssid, bssid, sich, uuids[0], pw, neu=False)
+        return False
+
     # ---------- Daten ----------
     def _farbe(self, ssid):
         if ssid not in self.farbe_ssid:
             self.farbe_ssid[ssid] = FARBEN[len(self.farbe_ssid) % len(FARBEN)]
         return self.farbe_ssid[ssid]
 
-    def _neue_verbindung(self, d):
-        if d is None:
+    def _neue_verbindung(self, geraet, d):
+        if d is None or geraet != self.geraet:   # Ergebnis eines vorher gewählten Geräts
             return False
         self.verbindung = d
         jetzt = time.monotonic()
@@ -455,8 +790,8 @@ class Fenster(Gtk.Window):
         self.mini.queue_draw()
         return False
 
-    def _neue_liste(self, liste):
-        if liste is None:
+    def _neue_liste(self, geraet, liste):
+        if liste is None or geraet != self.geraet:
             return False
         jetzt = time.monotonic()
         verbunden_bssid = self.verbindung.get("bssid")
@@ -554,10 +889,11 @@ class Fenster(Gtk.Window):
             self.liste.expand_all()
         self.status.set_text(
             "„ca.“ = aus Prozent geschätzt · gut ab −67 dBm · Zeile wählen → Verlauf · "
-            "Tasten: F5 suchen, Leertaste Pause, 1/2/3 Reiter, Strg+Q Ende" if self.niedrig else
+            "Tasten: F5 suchen, Enter/V verbinden, G Gerät, Leertaste Pause, 1/2/3 Reiter, Strg+Q Ende"
+            if self.niedrig else
             "dBm: verbundener Zugangspunkt gemessen, andere aus Prozent geschätzt (ca.).  "
             "Gut ab −67 dBm, für Videotelefonie besser als −70 dBm.  "
-            "Zeile anklicken → Verlauf.")
+            "Zeile anklicken → Verlauf, Doppelklick → verbinden.")
 
     def _auswahl(self, sel):
         m, it = sel.get_selected()
@@ -568,6 +904,7 @@ class Fenster(Gtk.Window):
         else:
             self.ausgewaehlt = ("netz", m[it][self.S_SSID])
         self.verlaufbild.queue_draw()
+        self._knopf_pruefen()
 
     # ---------- Verbindung ----------
     def _zeige_verbindung(self):

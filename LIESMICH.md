@@ -10,6 +10,18 @@ Benötigt: python3-gobject, gtk3, NetworkManager (nmcli), iw, hwdata (alles im R
   (aus `/usr/share/hwdata/oui.txt`), Band, Kanal, Signal %, dBm, Rate, Sicherheit. Spalten sortierbar.
 - **Kanäle:** Belegung 2,4 GHz (Signalglocken über ±2 Kanäle) und 5 GHz, Empfehlung des am
   wenigsten belegten Kanals (2,4 GHz: 1/6/11).
+- **Gerät wählen** (Auswahlfeld oben links, Taste G): alle WLAN-Geräte laut NetworkManager, z. B. eingebaute
+  Karte und USB-WLAN-Stick; neu eingesteckte Geräte erscheinen nach ein paar Sekunden.
+- **Verbinden** (Knopf oben rechts, Doppelklick, Enter oder V): mit dem gewählten Zugangspunkt bzw. Netz
+  (Netz-Zeile = stärkster Zugangspunkt) über das gewählte Gerät.
+  - Gespeichertes Profil vorhanden → wird benutzt (`nmcli con up … ap <BSSID>`); die BSSID gilt nur für diese
+    Verbindung, das Profil bleibt frei für Roaming.
+  - Neues Netz → Passwortabfrage, neues Profil (Name = SSID), Passwort wird im Systemprofil gespeichert.
+    Übergabe über eine nur für den Benutzer lesbare Datei in `$XDG_RUNTIME_DIR`, nie auf der Befehlszeile.
+    Schlägt die Verbindung fehl, wird das neu angelegte Profil wieder entfernt.
+  - Gespeichertes Passwort falsch → erneute Abfrage. WPA-Enterprise und versteckte Netze: über die Systemeinstellungen.
+  - Achtung: Verbinden wechselt das WLAN des gewählten Geräts (bestehende Verbindung darauf wird getrennt).
+  - Test ohne echte Änderung: `WLANSCANNER_TROCKEN=1 ./wlanscanner.py` (zeigt nmcli-Befehle nur an).
 - **Verlauf:** Signal der letzten 5 min; Netz in der Liste anklicken = alle seine Zugangspunkte,
   Zugangspunkt anklicken = nur dieser.
 
@@ -45,6 +57,8 @@ Bei Bildschirmen unter 800 px Höhe startet das Fenster maximiert mit niedrigere
 | Leertaste | anhalten / weiter |
 | 1 / 2 / 3 | Reiter Netze / Kanäle / Verlauf (Strg+Tab: nächster) |
 | ↑ ↓ | in der Liste wählen → Verlauf zeigt diese Auswahl |
+| Enter oder V | mit Auswahl verbinden |
+| G | WLAN-Gerät wählen |
 | Esc oder Strg+Q | beenden |
 
 Testen einer anderen Bildschirmgröße: `WLANSCANNER_GROESSE=1280x720 ./wlanscanner.py`
