@@ -5,6 +5,7 @@ name: Windows-Build
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", ".gitignore", "werkzeuge/**"]   # nur bei Programmänderungen bauen
   workflow_dispatch:
 
 jobs:
