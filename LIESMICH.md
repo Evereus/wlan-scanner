@@ -16,3 +16,12 @@ Benötigt: python3-gobject, gtk3, NetworkManager (nmcli), iw, hwdata (alles im R
 Daten: `nmcli dev wifi list` alle 2 s, neuer Suchlauf (`nmcli dev wifi rescan`) alle 15 s oder per Knopf.
 Fremde Zugangspunkte liefert NetworkManager nur in Prozent; dBm daraus geschätzt („ca.“, -40 dBm = 100 %,
 -100 dBm = 0 %). Nicht mehr gesehene Zugangspunkte verschwinden nach 2 min.
+
+## Raspberry Pi (Raspberry Pi OS, 720×720 HyperPixel)
+
+Läuft ebenso: Dateien nach `~/Projekte/WlanScanner` kopieren, `./verknuepfung-anlegen.sh` (Starter auf `~/Desktop`).
+- `iw` liegt dort in `/usr/sbin` (wird gefunden); ohne `iw` kommen die dBm aus `/proc/net/wireless`.
+- Herstellerliste fehlt im System → `oui.txt` (aus `/usr/share/hwdata/`) neben das Programm legen
+  (nicht im Repo, 6 MB) oder `sudo apt install ieee-data`.
+- Auf Bildschirmen < 1100 px: Fenster maximiert, Hersteller/Band/Rate ausgeblendet, kleinere Grafiken.
+- Suchlauf (`nmcli dev wifi rescan`) ist nur aus der Desktop-Sitzung erlaubt, nicht per SSH (polkit).

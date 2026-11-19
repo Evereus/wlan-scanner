@@ -5,7 +5,8 @@ Datenquellen (ohne Root-Rechte):
   - nmcli dev wifi list   : alle Zugangspunkte (BSSID, Kanal, Signal in %)
   - nmcli dev wifi rescan : neuen Suchlauf anstoßen (alle 15 s)
   - iw dev <wlan> link    : echte dBm-Werte des verbundenen Zugangspunkts (jede Sekunde)
-  - /usr/share/hwdata/oui.txt : Hersteller zur MAC-Adresse
+    (ohne iw, z. B. Raspberry Pi OS: /proc/net/wireless + nmcli)
+  - oui.txt (hwdata/ieee-data oder neben dem Programm) : Hersteller zur MAC-Adresse
 
 NetworkManager liefert für fremde Zugangspunkte nur Prozent; daraus wird
 der dBm-Wert zurückgerechnet (NM: -40 dBm = 100 %, -100 dBm = 0 %), daher „ca.“.
@@ -21,7 +22,8 @@ import time
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk, Pango  # noqa: E402
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 AKTUALISIEREN_S = 2        # Liste neu lesen
 SUCHLAUF_S = 15            # neuen Scan anstoßen
@@ -92,8 +94,14 @@ class Hersteller:
         threading.Thread(target=self._laden, daemon=True).start()
 
     def _laden(self):
+        hier = os.path.dirname(os.path.abspath(__file__))
+        pfad = next((p for p in ("/usr/share/hwdata/oui.txt", "/usr/share/ieee-data/oui.txt",
+                                 "/usr/share/misc/oui.txt", os.path.join(hier, "oui.txt"))
+                     if os.path.exists(p)), None)
+        if not pfad:
+            return
         try:
-            with open("/usr/share/hwdata/oui.txt", encoding="utf-8", errors="replace") as f:
+            with open(pfad, encoding="utf-8", errors="replace") as f:
                 for z in f:
                     if "(hex)" in z:
                         p, _, name = z.partition("(hex)")
@@ -183,9 +191,35 @@ class Abfrage(threading.Thread):
                 continue
         return ergebnis
 
+    def _verbindung_ohne_iw(self):
+        """Ersatz ohne iw: verbundener AP aus nmcli, echte dBm aus /proc/net/wireless."""
+        try:
+            aus = subprocess.run(
+                ["nmcli", "-t", "-f", "IN-USE,BSSID,SSID,FREQ,RATE",
+                 "dev", "wifi", "list", "ifname", self.geraet, "--rescan", "no"],
+                capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        d = {}
+        for z in aus.splitlines():
+            f = nmcli_felder(z)
+            if len(f) >= 5 and f[0] == "*":
+                d = {"bssid": f[1].upper(), "ssid": f[2], "freq": f[3].split()[0], "rate": f[4]}
+                break
+        if not d:
+            return {}
+        try:
+            with open("/proc/net/wireless") as w:
+                for z in w:
+                    if z.strip().startswith(self.geraet + ":"):
+                        d["dbm"] = str(int(float(z.split()[3])))
+        except (OSError, ValueError, IndexError):
+            pass
+        return d
+
     def _verbindung(self):
         if not self.iw:
-            return None
+            return self._verbindung_ohne_iw()
         try:
             aus = subprocess.run([self.iw, "dev", self.geraet, "link"],
                                  capture_output=True, text=True, timeout=5).stdout
@@ -215,6 +249,12 @@ class Fenster(Gtk.Window):
     def __init__(self):
         super().__init__(title="WLAN-Scanner")
         self.set_default_size(1060, 700)
+        # kleiner Bildschirm (z. B. HyperPixel 720x720): Fenster füllt ihn aus
+        anzeige = Gdk.Display.get_default()
+        monitor = anzeige.get_primary_monitor() or anzeige.get_monitor(0) if anzeige else None
+        self.klein = bool(monitor and monitor.get_geometry().width < 1100)
+        if self.klein:
+            self.maximize()
         self.set_icon_name("network-wireless")
         self.connect("destroy", Gtk.main_quit)
 
@@ -277,17 +317,18 @@ class Fenster(Gtk.Window):
         self.gross.set_size_request(150, -1)
         kasten.pack_start(self.gross, False, False, 0)
         self.info = Gtk.Label(xalign=0, yalign=0.5, selectable=True)
+        self.info.set_max_width_chars(46 if self.klein else 60)
         self.info.set_line_wrap(True)
         kasten.pack_start(self.info, False, False, 0)
         self.mini = Gtk.DrawingArea()
-        self.mini.set_size_request(320, 90)
+        self.mini.set_size_request(160 if self.klein else 320, 90)
         self.mini.connect("draw", self._zeichne_mini)
         kasten.pack_end(self.mini, True, True, 0)
         haupt.pack_start(rahmen, False, False, 0)
 
         # Reiter
         reiter = Gtk.Notebook()
-        reiter.set_size_request(-1, 420)
+        reiter.set_size_request(-1, 240 if self.klein else 420)
         haupt.pack_start(reiter, True, True, 0)
 
         self.modell = Gtk.TreeStore(str, str, str, str, int, int, str, int, str, str, str,
@@ -311,6 +352,7 @@ class Fenster(Gtk.Window):
         self.reiter = reiter
 
         self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
         self.status.get_style_context().add_class("dim-label")
         haupt.pack_start(self.status, False, False, 0)
 
@@ -328,11 +370,12 @@ class Fenster(Gtk.Window):
             self.liste.append_column(c)
             return c, r
 
-        c, r = textspalte("Netz / Zugangspunkt", self.S_NAME, breite=220, ellipse=True)
+        c, r = textspalte("Netz / Zugangspunkt", self.S_NAME, breite=150 if self.klein else 220,
+                          ellipse=True)
         c.add_attribute(r, "foreground", self.S_FARBE)
         textspalte("MAC (BSSID)", self.S_BSSID)
-        textspalte("Hersteller", self.S_HERST, breite=140, ellipse=True)
-        textspalte("Band", self.S_BAND)
+        herst, _ = textspalte("Hersteller", self.S_HERST, breite=140, ellipse=True)
+        bnd, _ = textspalte("Band", self.S_BAND)
         c, r = textspalte("Kanal", self.S_KANAL)
         r.set_property("xalign", 1.0)
 
@@ -344,8 +387,11 @@ class Fenster(Gtk.Window):
 
         c, r = textspalte("dBm", self.S_DBMTEXT, sortieren=self.S_DBM)
         r.set_property("xalign", 1.0)
-        textspalte("Rate", self.S_RATE)
+        rate, _ = textspalte("Rate", self.S_RATE)
         textspalte("Sicherheit", self.S_SICH)
+        if self.klein:   # schmaler Bildschirm: Wichtiges zuerst sichtbar
+            for spalte in (herst, bnd, rate):
+                spalte.set_visible(False)
 
     def _pause(self, knopf):
         if knopf.get_active():
@@ -474,6 +520,7 @@ class Fenster(Gtk.Window):
         if neu_eingefuegt:
             self.liste.expand_all()
         self.status.set_text(
+            "„ca.“ = aus Prozent geschätzt · gut ab −67 dBm · Zeile antippen → Verlauf" if self.klein else
             "dBm: verbundener Zugangspunkt gemessen, andere aus Prozent geschätzt (ca.).  "
             "Gut ab −67 dBm, für Videotelefonie besser als −70 dBm.  "
             "Zeile anklicken → Verlauf.")
@@ -495,12 +542,17 @@ class Fenster(Gtk.Window):
             self.gross.set_markup("<span size='xx-large' weight='bold'>–</span>")
             self.info.set_text("Nicht mit einem WLAN verbunden.")
             return
-        dbm = int(d.get("dbm", -100))
+        ap = self.aps.get(d["bssid"])
+        if d.get("dbm"):
+            dbm, ca = int(d["dbm"]), ""
+        elif ap:
+            dbm, ca = ap.dbm, "ca. "          # kein Messwert: aus Prozent geschätzt
+        else:
+            dbm, ca = -100, "? "
         self.gross.set_markup(
             f"<span font_size='28000' weight='bold' foreground='{hex_farbe(signal_farbe(dbm))}'>{dbm}</span>"
-            f"\n<span size='large'>dBm · {signal_wort(dbm)}</span>")
+            f"\n<span size='large'>{ca}dBm · {signal_wort(dbm)}</span>")
         freq = float(d.get("freq", 0))
-        ap = self.aps.get(d["bssid"])
         kanal = f"Kanal {ap.kanal}, " if ap else ""
         breite = re.search(r"(\d+)MHz", d.get("rx", ""))
         breite = f", {breite.group(1)} MHz breit" if breite else ""
@@ -509,7 +561,8 @@ class Fenster(Gtk.Window):
             f"<b>{GLib.markup_escape_text(d.get('ssid', ''))}</b>",
             f"Zugangspunkt {d['bssid']}" + (f"  ({GLib.markup_escape_text(herst)})" if herst else ""),
             f"{band(freq)}, {kanal}{freq:.0f} MHz{breite}",
-            f"Empfang {d.get('rx', '?').split(' MCS')[0]}   Senden {d.get('tx', '?').split(' MCS')[0]}",
+            (f"Empfang {d.get('rx', '?').split(' MCS')[0]}   Senden {d.get('tx', '?').split(' MCS')[0]}"
+             if "rx" in d else f"Rate {d.get('rate', '?')}"),
         ]
         if ap:
             z.append(f"Sicherheit: {GLib.markup_escape_text(ap.sicherheit)}")
@@ -603,7 +656,7 @@ class Fenster(Gtk.Window):
         cr.set_font_size(13)
         cr.move_to(12, 22)
         cr.show_text(titel)
-        legende_b = 300
+        legende_b = 220 if self.klein else 300
         self._kurven(cr, 10, 34, b - legende_b - 20, h - 44, t, reihen)
         cr.set_font_size(11)
         for i, (farbe, text) in enumerate(legende):
@@ -613,7 +666,7 @@ class Fenster(Gtk.Window):
             cr.fill()
             cr.set_source_rgba(*t, 0.85)
             cr.move_to(b - legende_b + 18, yy)
-            cr.show_text(text[:44])
+            cr.show_text(text[:32] if self.klein else text[:44])
         if not aps:
             cr.move_to(20, 60)
             cr.show_text("Noch keine Messwerte.")
