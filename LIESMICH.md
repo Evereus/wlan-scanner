@@ -1,7 +1,7 @@
 # WLAN-Scanner (Laptop)
 
 Grafisches Programm (Python 3 + GTK 3), läuft ohne sudo. Start: Schreibtisch / Menü „WLAN-Scanner“
-oder `~/Projekte/WlanScanner/wlanscanner.py`. Starter neu anlegen: `./verknuepfung-anlegen.sh`.
+oder `~/Projekte/uConsole/WlanScanner/wlanscanner.py` (Laptop). Starter neu anlegen: `./verknuepfung-anlegen.sh`.
 Benötigt: python3-gobject, gtk3, NetworkManager (nmcli), iw, hwdata (alles im RHEL-Standard).
 
 - **Aktuelle Verbindung:** echte dBm (aus `iw dev wlp3s0 link`, jede Sekunde), Zugangspunkt + Hersteller,
